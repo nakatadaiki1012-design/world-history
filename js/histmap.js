@@ -1,6 +1,17 @@
 /* 歴史地図（年代のツマミつき）
    createHistMap(host, opts) で、どの画面にも置ける。
    opts: year, view, onYear(y), onSelect({type, id}), onView(v), bar(false で下のツマミを出さない), mini(小さい地図) */
+// 地図の形・名前の位置などの計算結果は、地図を作りなおしても使えるように、ここ（ファイル全体）にとっておく
+// （ほかの画面から地図にもどったとき、同じ計算をくり返さない）。見る範囲と画面の大きさごとに、最近の6つまで
+const HM_CACHE = new Map();
+function hmCache(key) {
+  let c = HM_CACHE.get(key);
+  if (c) { HM_CACHE.delete(key); HM_CACHE.set(key, c); return c; }   // 最近使ったものを後ろへ
+  c = { pathCaches: new Map(), labels: new Map(), land: new Map(), mesh: new Map(), grat: new Map() };
+  HM_CACHE.set(key, c);
+  if (HM_CACHE.size > 6) HM_CACHE.delete(HM_CACHE.keys().next().value);
+  return c;
+}
 function createHistMap(host, opts = {}) {
   const st = {
     year: fixYear(opts.year != null ? opts.year : 750),
@@ -351,7 +362,7 @@ function createHistMap(host, opts = {}) {
   // 一度計算した細かさの形はとっておく（拡大・縮小を行ったり来たりしても、すぐ出る）
   let pathCaches = new Map(), detailJob = 0;
   // 大きな形（MultiPolygon・MultiLineString）を、点の数がだいたい同じになるように分ける
-  const landByK = new Map(), meshByK = new Map();
+  let landByK = new Map(), meshByK = new Map(), gratByK = new Map();
   function splitGeo(geo, max = 2000) {
     const g = geo.type === 'Feature' ? geo.geometry : geo;
     if (!g || (g.type !== 'MultiPolygon' && g.type !== 'MultiLineString')) return [geo];
@@ -388,8 +399,8 @@ function createHistMap(host, opts = {}) {
       if (meshByK.has(lk) && meshByK.get(lk)[0] === drawStatic.mesh) newMesh = meshByK.get(lk)[1];
       else { const parts = [], m = drawStatic.mesh; pieces(m, parts); tasks.push(() => { newMesh = parts.join(''); meshByK.set(lk, [m, newMesh]); }); }
     }
-    each(gTerr.selectAll('path'), d => P(d));
-    each(gWater.selectAll('path'), d => P(d));
+    each(gTerr.selectAll('path'), pathOf);   // 地形・川も、細かさごとにとっておく
+    each(gWater.selectAll('path'), pathOf);
     let i = 0;
     (function run() {
       if (job !== detailJob) return;
@@ -411,7 +422,7 @@ function createHistMap(host, opts = {}) {
     })();
   }
   // 地形などのデータがあとから届いたら、かき直す
-  function onLate() { if (pr) { buildTerrain(); requestDraw(); } }   // 地形の層だけ作る（土台はかき直さない）
+  function onLate() { if (pr) { const j = staticJob; buildTerrain(() => j === staticJob); requestDraw(); } }   // 地形の層だけ作る（土台はかき直さない）
   window.addEventListener('lateready', onLate, { once: true });   // 地形が届いたら1回だけかき直す
   // 地域の地図（地球儀の形）では、中心から離れすぎた所（80°より遠い）の点は出さない。
   // 形（国・陸）は切り取られるのに、点だけが丸い縁の外（宇宙）に出てしまうため
@@ -425,10 +436,13 @@ function createHistMap(host, opts = {}) {
   }
   function buildBase() {
     pr = farCut(GEO.projection(st.view, st.w, st.h), st.view);
-    labelCache.clear(); landByK.clear(); meshByK.clear();
+    // 同じ範囲・同じ大きさの地図なら、前に計算した形・名前の位置をそのまま使う
+    const C = opts.mini ? hmCache('mini|' + st.view + '|' + st.w + '|' + st.h) : hmCache(st.view + '|' + st.w + '|' + st.h);
+    labelCache = C.labels; landByK = C.land; meshByK = C.mesh; gratByK = C.grat;
     detailK = Math.pow(2, Math.max(0, Math.floor(Math.log2(st.k || 1))));
     path = makePath(detailK);
-    detailJob++; pendingCommit = null; pathCaches = new Map([[detailK, [new WeakMap(), new WeakMap()]]]);
+    detailJob++; pendingCommit = null; pathCaches = C.pathCaches;
+    if (!pathCaches.has(detailK)) pathCaches.set(detailK, [new WeakMap(), new WeakMap()]);
     [pathCache, boundsCache] = pathCaches.get(detailK);
     drawStatic();
     renderViews();
@@ -436,22 +450,55 @@ function createHistMap(host, opts = {}) {
     if (drawnOnce) warmUp();
   }
   // 年によって変わらないもの（海・陸・経緯線・今の国境・地形）
+  // 重い計算を、1コマに少しずつ（8ミリ秒まで）進める。alive() が false になったらやめる
+  function runChunks(tasks, done, alive) {
+    let i = 0;
+    (function step() {
+      if (!alive()) return;
+      const t0 = performance.now();
+      while (i < tasks.length && performance.now() - t0 < 8) tasks[i++]();
+      if (i < tasks.length) requestAnimationFrame(step); else if (done) done();
+    })();
+  }
+  let staticJob = 0;
+  // 年によって変わらないもの（海・陸・経緯線・今の国境・地形）
+  // はじめて見る範囲では、陸地や国境の形を少しずつ計算して、できたところで描く（そのあいだも地図をさわれる）
   function drawStatic() {
-    const { land, countries } = GEO.world();
-    landPath = path(land);
+    const { land } = GEO.world();
+    const job = ++staticJob, P = path, lk = st.view + '|' + detailK;
+    const alive = () => job === staticJob;
+    // ページで最初に描く地図は、何もない画面を見せないように一度に描く（2回目からは少しずつ）
+    const lazy = !!HM_CACHE.drawnAny;
+    let gratD = gratByK.get(lk); if (gratD === undefined) { gratD = P(d3.geoGraticule10()); gratByK.set(lk, gratD); }
     gBase.selectAll('*').remove();
     gBase.append('rect').attr('class', 'hm-sea').attr('x', -st.w).attr('y', -st.h).attr('width', st.w * 3).attr('height', st.h * 3);
-    gBase.append('path').attr('class', 'hm-grat').attr('d', path(d3.geoGraticule10()));
-    gBase.append('path').attr('class', 'hm-land').attr('d', landPath);
+    gBase.append('path').attr('class', 'hm-grat').attr('d', gratD);
+    const landEl = gBase.append('path').attr('class', 'hm-land');
     // 海の「ふた」：国の色や影は海の上にもはみ出して描き、上から海の色でかくす（切り抜きより、ずっと軽い）
     gMask.selectAll('*').remove();
     const W3 = st.w * 4, H3 = st.h * 4;
-    gMask.append('path').attr('class', 'hm-seamask').attr('fill-rule', 'evenodd')
-      .attr('d', `M${-W3},${-H3}H${W3 + st.w}V${H3 + st.h}H${-W3}Z` + landPath);
+    const maskEl = gMask.append('path').attr('class', 'hm-seamask').attr('fill-rule', 'evenodd');
+    const setLand = d => { landPath = d; landEl.attr('d', d); maskEl.attr('d', `M${-W3},${-H3}H${W3 + st.w}V${H3 + st.h}H${-W3}Z` + d); gMask.style('display', null); };
+    const cachedLand = landByK.get(lk);
+    if (cachedLand !== undefined) setLand(cachedLand);
+    else if (!lazy) { const d = P(land); landByK.set(lk, d); setLand(d); }
+    else {
+      gMask.style('display', 'none');   // 陸地ができるまでは、ふたをしない（全部が海色にならないように）
+      const parts = [], tasks = splitGeo(land).map((g, j) => () => { parts[j] = P(g) || ''; });
+      runChunks(tasks, () => { const d = parts.join(''); landByK.set(lk, d); setLand(d); }, alive);
+    }
     gModern.selectAll('*').remove();
     if (!drawStatic.mesh) drawStatic.mesh = topojson.mesh(window.WORLD_TOPO, window.WORLD_TOPO.objects.countries, (a, b) => a !== b);
-    gModern.append('path').attr('class', 'hm-modern').attr('d', path(drawStatic.mesh));
-    buildTerrain();
+    const meshEl = gModern.append('path').attr('class', 'hm-modern');
+    const mm = meshByK.get(lk), mesh = drawStatic.mesh;
+    if (mm && mm[0] === mesh) meshEl.attr('d', mm[1]);
+    else if (!lazy) { const d = P(mesh); meshByK.set(lk, [mesh, d]); meshEl.attr('d', d); }
+    else {
+      const parts = [], tasks = splitGeo(mesh).map((g, j) => () => { parts[j] = P(g) || ''; });
+      runChunks(tasks, () => { const d = parts.join(''); meshByK.set(lk, [mesh, d]); meshEl.attr('d', d); }, alive);
+    }
+    buildTerrain(lazy ? alive : null);
+    HM_CACHE.drawnAny = true;
   }
 
   // --- 陰影起伏を、今の見え方で描きなおす（動かし終わってから） ---
@@ -481,35 +528,36 @@ function createHistMap(host, opts = {}) {
   }
 
   // --- 地形（山脈・砂漠・高原）と川・湖 ---
-  let terr = null;
+  // 地形の形は、地図を作りなおしても同じものを使う（形ごとの計算結果をとっておけるように）
   function terrainData() {
-    if (terr || !window.TERRAIN) return terr;
+    if (HM_CACHE.terr || !window.TERRAIN) return HM_CACHE.terr || null;
     const t = window.TERRAIN;
-    terr = {
+    HM_CACHE.terr = {
       regions: topojson.feature(t, t.objects.regions).features,
       rivers: topojson.feature(t, t.objects.rivers_ja).features,
       lakes: topojson.feature(t, t.objects.lakes).features
     };
-    return terr;
+    return HM_CACHE.terr;
   }
   const TCLS = { 'Range/mtn': 'mtn', Desert: 'des', Plateau: 'pla', Tundra: 'tun', Foothills: 'mtn' };
-  function buildTerrain() {
+  function buildTerrain(alive) {
     gTerr.selectAll('*').remove(); gWater.selectAll('*').remove();
     const T = terrainData(); if (!T) return;
-    // 地形も海のふたで隠れる（切り抜きは使わない）
-    gTerr.selectAll('path').data(T.regions.filter(f => TCLS[f.properties.c])).join('path')
-      .attr('class', f => 'tr-' + TCLS[f.properties.c]).attr('d', path);
-    gWater.selectAll('path.tr-lake').data(T.lakes).join('path').attr('class', 'tr-lake').attr('d', path);
-    gWater.selectAll('path.tr-riv').data(T.rivers).join('path').attr('class', 'tr-riv').attr('d', path)
-      .attr('stroke-width', f => Math.max(0.5, 2.2 - f.properties.r * 0.25));
+    // 地形も海のふたで隠れる（切り抜きは使わない）。alive があれば、形は少しずつ入れる（前に計算した形はすぐ）
+    const fill = sel => { if (!alive) { sel.attr('d', pathOf); return; } const tasks = []; sel.each(function (f) { const n = this; tasks.push(() => n.setAttribute('d', pathOf(f) || '')); }); runChunks(tasks, null, alive); };
+    fill(gTerr.selectAll('path').data(T.regions.filter(f => TCLS[f.properties.c])).join('path')
+      .attr('class', f => 'tr-' + TCLS[f.properties.c]));
+    fill(gWater.selectAll('path.tr-lake').data(T.lakes).join('path').attr('class', 'tr-lake'));
+    fill(gWater.selectAll('path.tr-riv').data(T.rivers).join('path').attr('class', 'tr-riv')
+      .attr('stroke-width', f => Math.max(0.5, 2.2 - f.properties.r * 0.25)));
     // 名前の位置（いちばん長い線のまん中・形のまん中）
-    T.rivers.forEach(f => {
+    if (!T.labeled) T.rivers.forEach(f => {
       if (!f.properties.n) return;
       const ls = f.geometry.type === 'LineString' ? [f.geometry.coordinates] : f.geometry.coordinates;
       const l = ls.reduce((a, b) => (b.length > a.length ? b : a), []);
       f.lab = l[Math.floor(l.length / 2)];
     });
-    T.regions.forEach(f => { f.lab = d3.geoCentroid(f); });
+    if (!T.labeled) { T.regions.forEach(f => { f.lab = d3.geoCentroid(f); }); T.labeled = true; }
     updateTerrain();
   }
   function updateTerrain() {
@@ -599,7 +647,7 @@ function createHistMap(host, opts = {}) {
   }
 
   // --- 名前の位置（いちばん大きい部分のまん中） ---
-  const labelCache = new Map();
+  let labelCache = new Map();
   function labelPoint(f) {
     const p = f.properties.p;
     // 決めてある名前の位置は、その時代の範囲の中にあるときだけ使う（国が小さくなった時代にずれないように）
@@ -622,34 +670,65 @@ function createHistMap(host, opts = {}) {
 
   // 手があいているときに、ほかの年の国の形と名前の位置を先に計算しておく（ツマミを動かしたとき軽くなる）
   let warmJob = 0;
+  let warmCenter = null;
   function warmUp() {
     if (opts.mini || !pr) return;
+    warmCenter = st.year;
     const job = ++warmJob, list = [];
     POLITIES.forEach(p => (p.shapes || []).forEach(sh => {
       const y = Math.round((Math.max(sh.from, p.start, YEAR_MIN) + Math.min(sh.to, p.end, YEAR_MAX)) / 2);
       list.push([Math.abs(y - st.year), p, y]);
     }));
     list.sort((a, b) => a[0] - b[0]);
+    // 先に用意するのは、今の年に近い時代から（スマホは前後150年、パソコンは前後400年まで）
+    const near = window.matchMedia('(max-width: 900px)').matches ? 150 : 400;
+    while (list.length && list[list.length - 1][0] > near) list.pop();
     let i = 0;
     const later = () => { if (window.requestIdleCallback) requestIdleCallback(step, { timeout: 2000 }); else setTimeout(step, 60); };
-    // 1つの国の計算も4つに分けて、すき間の時間だけ使う（指で動かし始めたときに待たせない）
-    let f = null, part = 0;
+    // 1つの国の計算も、小さな仕事に分けて、すき間の時間だけ使う（大きな国の形は、さらに点2000こずつに分ける）
+    // こうすると、指で動かし始めたときに待たせる時間が短くなる
+    let q = [];
+    function tasksFor(f) {
+      const t = [];
+      if (pathCache.get(f) === undefined) {
+        const parts = splitGeo(f, 2000);
+        if (parts.length <= 1) t.push(() => pathOf(f));
+        else {
+          const P = path, PC = pathCache, BC = boundsCache, ds = [], bs = [];
+          parts.forEach((g, j) => t.push(() => { ds[j] = P(g) || ''; bs[j] = P.bounds(g); }));
+          t.push(() => {
+            if (PC.get(f) === undefined) PC.set(f, ds.join(''));
+            if (!BC.get(f)) {
+              const b = [[Infinity, Infinity], [-Infinity, -Infinity]];
+              bs.forEach(x => { if (x && isFinite(x[0][0])) { b[0][0] = Math.min(b[0][0], x[0][0]); b[0][1] = Math.min(b[0][1], x[0][1]); b[1][0] = Math.max(b[1][0], x[1][0]); b[1][1] = Math.max(b[1][1], x[1][1]); } });
+              if (isFinite(b[0][0])) BC.set(f, b);
+            }
+          });
+        }
+      }
+      t.push(() => boundsOf(f));
+      t.push(() => labelPoint(f));
+      return t;
+    }
     function step(dl) {
       if (job !== warmJob) return;
       if (gest || fly || st.scrub) { setTimeout(later, 300); return; }   // 動かしているあいだは休む
       const t0 = performance.now(), left = () => dl && dl.timeRemaining ? dl.timeRemaining() > 1 : performance.now() - t0 < 5;
-      while (i < list.length && left()) {
-        if (part === 0) { const [, p, y] = list[i]; f = GEO.shapeAt(p, y); part = f ? 1 : 4; }
-        else if (part === 1) { pathOf(f); part = 2; }
-        else if (part === 2) { boundsOf(f); part = 3; }
-        else if (part === 3) { labelPoint(f); part = 4; }
-        if (part === 4) { part = 0; f = null; i++; }
+      while (left()) {
+        if (!q.length) {
+          if (i >= list.length) break;
+          const [, p, y] = list[i++]; const f = GEO.shapeAt(p, y);
+          if (f) q = tasksFor(f);
+          continue;
+        }
+        q.shift()();
       }
-      if (i < list.length) later();
+      if (i < list.length || q.length) later();
     }
     setTimeout(later, 1500);
   }
   let feats = [], shownPeople = [], shownEvents = [];
+  let lastScrubPlace = 0;
   let drawnOnce = false;
   function draw() {
     if (!pr) return;
@@ -677,6 +756,19 @@ function createHistMap(host, opts = {}) {
       .on('mouseleave', hideTipMouse)
       .merge(ss).attr('d', pathOf).attr('fill', f => `url(#${f.pat})`).attr('stroke', f => f.properties.p.color || '#888');
     if (opts.only) feats = feats.filter(f => opts.only.includes(f.properties.p.id));
+    // ツマミを動かしている最中は、まだ計算していない形を1コマに 12 ミリ秒ぶんだけ計算する。
+    // 間に合わない国は、ひとつ前の形のまま（消さない）にして、次のコマでつづきを計算する
+    if (st.scrub && !opts.mini) {
+      const t0 = performance.now(), prev = new Map();
+      gPol.selectAll('path.hm-pol').each(d => prev.set(d.properties.p.id, d));
+      let missing = false;
+      feats = feats.map(f => {
+        if (pathCache.get(f) !== undefined) return f;
+        if (performance.now() - t0 < 12) { pathOf(f); return f; }
+        missing = true; return prev.get(f.properties.p.id) || null;
+      }).filter(Boolean);
+      if (missing) requestAnimationFrame(requestDraw);
+    }
     const sel = st.sel;
     const ps = gPol.selectAll('path.hm-pol').data(feats, f => f.properties.p.id + '|' + f.properties.s.from);
     ps.exit().remove();
@@ -711,7 +803,9 @@ function createHistMap(host, opts = {}) {
     if (sel && sel.type === 'event' && !shownEvents.some(x => x.i === sel.id) && EVENTS[sel.id]) shownEvents.push({ e: EVENTS[sel.id], i: sel.id });
     shownEvents.forEach(x => { const end = x.e.end || x.e.year; x.age = y >= x.e.year && y <= end ? 0 : Math.max(0, y - end); x.win = win; });
 
-    placeOverlay();
+    // ツマミを動かしている最中は、名前の置きなおしを 0.16 秒に1回までにする（国の形は毎回かえる）
+    if (st.scrub && !opts.mini) { const now = performance.now(); if (now - lastScrubPlace > 160) { lastScrubPlace = now; placeOverlay(); } }
+    else placeOverlay();
     // 引きの地図の国の色は、年が止まってから作りなおす（ツマミを動かしているあいだは四角だけ）
     drawInset(true); clearTimeout(insetTimer); insetTimer = setTimeout(() => drawInset(), 350);
     // 年の表示
@@ -1452,7 +1546,7 @@ function createHistMap(host, opts = {}) {
     y = fixYear(y);
     if (y === st.year && pr) return;
     st.year = y;
-    if (pr) { st.scrub = true; clearTimeout(scrubT); scrubT = setTimeout(() => { st.scrub = false; placeOverlay(); }, 450); }
+    if (pr) { st.scrub = true; clearTimeout(scrubT); scrubT = setTimeout(() => { st.scrub = false; placeOverlay(); if (warmCenter !== null && Math.abs(st.year - warmCenter) > 40) warmUp(); }, 450); }   // 別の時代へ移ったら、その時代を先に用意しなおす
     // ツマミを速く動かしても、描くのは1コマに1回だけ（最後の年だけ描く）
     requestDraw();
     if (opts.onYear) opts.onYear(y);
@@ -1460,7 +1554,6 @@ function createHistMap(host, opts = {}) {
   function setView(v, keepZoom) {
     if (!GEO.VIEWS[v]) return;
     st.view = v;
-    labelCache.clear();
     buildBase();
     if (!keepZoom) { st.t = d3.zoomIdentity; zsel.call(zoom.transform, d3.zoomIdentity); fitWorldTall(); }
     requestDraw();

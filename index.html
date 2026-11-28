@@ -286,7 +286,7 @@ button.chip[aria-pressed="true"], button.chip.on { background: var(--ink); color
 .mapview { display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 25vw, 600px); gap: 12px; height: calc(100vh - var(--top-h) - 36px); height: calc(100dvh - var(--top-h) - 36px); min-height: 520px; }
 .mapview .hm { min-height: 0; }
 .side { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
-.side-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; min-height: 0; }
+.side-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; min-height: 0; contain: layout style; }   /* 説明の欄を書きかえても、ページ全体の並べなおしをしない */
 .side { font-size: clamp(14px, 0.78vw + 4px, 21px); }
 .side h2 { font-size: 1.45em; margin: 4px 0 2px; }
 .side h3 { font-size: 1.03em; margin: 14px 0 6px; padding-bottom: 3px; border-bottom: 1px solid var(--line); }
